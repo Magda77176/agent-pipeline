@@ -1,0 +1,167 @@
+# CI/CD Pipeline — Build, Test, Deploy to Cloud Run
+#
+# Déclenché sur chaque push sur main.
+# 
+# Ce que ça fait :
+# 1. Checkout le code
+# 2. Lance les tests Python
+# 3. S'authentifie sur GCP
+# 4. Déploie chaque agent sur Cloud Run
+#
+# C'est ce que L'Oréal demande : "CI/CD pour passer d'un PoC à des opérations fiables"
+
+name: Deploy Agent Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PROJECT_ID: jarvis-v2-488311
+  REGION: us-central1
+
+jobs:
+
+  # ============================================================
+  # JOB 1 : Tests
+  # ============================================================
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest httpx
+      
+      - name: Run tests
+        run: pytest tests/ -v --tb=short
+
+  # ============================================================
+  # JOB 2 : Deploy (seulement si tests OK + push sur main)
+  # ============================================================
+  deploy:
+    name: Deploy to Cloud Run
+    runs-on: ubuntu-latest
+    needs: test  # Attend que les tests passent
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    # Permissions pour s'authentifier sur GCP via Workload Identity
+    permissions:
+      contents: read
+      id-token: write
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      # Authentification GCP — deux méthodes possibles :
+      # 1. Workload Identity Federation (recommandé, pas de clé JSON)
+      # 2. Service Account Key (plus simple, moins sécurisé)
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      # Déployer chaque service dans l'ordre
+      # MCP Tools en premier (les autres en dépendent)
+      
+      - name: Deploy MCP Tools
+        run: |
+          cp mcp_server/Dockerfile Dockerfile
+          gcloud run deploy mcp-tools \
+            --source . \
+            --region ${{ env.REGION }} \
+            --project ${{ env.PROJECT_ID }} \
+            --allow-unauthenticated \
+            --memory 512Mi \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }}"
+      
+      - name: Get MCP Tools URL
+        id: mcp
+        run: |
+          URL=$(gcloud run services describe mcp-tools --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+          echo "url=$URL" >> $GITHUB_OUTPUT
+      
+      - name: Deploy Enrichment
+        run: |
+          cp agents/enrichment/Dockerfile Dockerfile
+          gcloud run deploy enrichment \
+            --source . \
+            --region ${{ env.REGION }} \
+            --project ${{ env.PROJECT_ID }} \
+            --allow-unauthenticated \
+            --memory 512Mi \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }},MCP_TOOLS_URL=${{ steps.mcp.outputs.url }}"
+      
+      - name: Deploy Qualification
+        run: |
+          cp agents/qualification/Dockerfile Dockerfile
+          gcloud run deploy qualification \
+            --source . \
+            --region ${{ env.REGION }} \
+            --project ${{ env.PROJECT_ID }} \
+            --allow-unauthenticated \
+            --memory 1Gi \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }},GOOGLE_CLOUD_LOCATION=us-central1"
+      
+      - name: Deploy Notification
+        run: |
+          cp agents/notification/Dockerfile Dockerfile
+          gcloud run deploy notification \
+            --source . \
+            --region ${{ env.REGION }} \
+            --project ${{ env.PROJECT_ID }} \
+            --allow-unauthenticated \
+            --memory 512Mi \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }}"
+      
+      - name: Deploy Orchestrator
+        run: |
+          ENRICHMENT_URL=$(gcloud run services describe enrichment --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+          QUALIFICATION_URL=$(gcloud run services describe qualification --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+          NOTIFICATION_URL=$(gcloud run services describe notification --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+          
+          cp agents/orchestrator/Dockerfile Dockerfile
+          gcloud run deploy orchestrator \
+            --source . \
+            --region ${{ env.REGION }} \
+            --project ${{ env.PROJECT_ID }} \
+            --allow-unauthenticated \
+            --memory 512Mi \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ env.PROJECT_ID }},MCP_TOOLS_URL=${{ steps.mcp.outputs.url }},ENRICHMENT_URL=$ENRICHMENT_URL,QUALIFICATION_URL=$QUALIFICATION_URL,NOTIFICATION_URL=$NOTIFICATION_URL"
+      
+      # Smoke test après déploiement
+      - name: Smoke Test
+        run: |
+          ORCH_URL=$(gcloud run services describe orchestrator --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+          
+          # Health check tous les services
+          for svc in mcp-tools enrichment qualification notification orchestrator; do
+            URL=$(gcloud run services describe $svc --region ${{ env.REGION }} --project ${{ env.PROJECT_ID }} --format 'value(status.url)')
+            STATUS=$(curl -s -o /dev/null -w '%{http_code}' $URL/health)
+            echo "$svc: $STATUS"
+            if [ "$STATUS" != "200" ]; then
+              echo "❌ $svc health check failed!"
+              exit 1
+            fi
+          done
+          
+          # Test pipeline complet
+          RESULT=$(curl -s -X POST $ORCH_URL/leads \
+            -H "Content-Type: application/json" \
+            -d '{"id":"ci-test","company_name":"CI Test Corp","website":"https://example.com","email":"test@example.com","source":"ci-cd"}')
+          
+          echo "Pipeline test: $RESULT"
+          echo "$RESULT" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['success'], 'Pipeline failed!'"
+          echo "✅ All checks passed!"
