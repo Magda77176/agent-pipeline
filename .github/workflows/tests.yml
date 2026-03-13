@@ -1,0 +1,49 @@
+# Tests automatiques sur chaque push et PR
+name: Tests
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  # Force Node.js 24 pour éviter les warnings de deprecation
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest httpx pytest-asyncio
+      
+      - name: Run tests
+        run: |
+          pytest tests/ -v --tb=short --cov=. --cov-report=term-missing
+      
+      - name: Lint with ruff (if available)
+        run: |
+          pip install ruff || echo "Ruff not available, skipping linting"
+          ruff check . || echo "Linting finished with warnings"
+        continue-on-error: true
